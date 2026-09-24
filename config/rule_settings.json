@@ -1,0 +1,20 @@
+{
+  "desired_inventory_per_set": 6,
+  "desired_inventory_across_sets": 20,
+  "condition_caps": {
+    "NM": 8,
+    "LP": 8,
+    "MP": 6,
+    "HP": 2,
+    "DMG": 0
+  },
+  "price_band_targets": {
+    "low_price_max": 5,
+    "mid_price_max": 20,
+    "low_price_target": 4,
+    "mid_price_target": 4,
+    "high_price_target": 2
+  },
+  "hvc_price_threshold": 100,
+  "hvc_max_copies": 2
+}

@@ -47,20 +47,61 @@ class ShopifyAPI:
             "Content-Type": "application/json",
             "X-Shopify-Access-Token": self.access_token,
         }
+
+        # Rate limiting config (env-overridable)
+        self.min_delay_seconds = self._get_env_float(
+            "SHOPIFY_MIN_REQUEST_DELAY_SECONDS",
+            0.3,
+            min_value=0.05
+        )
+        self.max_retry_attempts = self._get_env_int(
+            "SHOPIFY_MAX_RETRY_ATTEMPTS",
+            3,
+            min_value=1
+        )
+        self.retry_backoff_seconds = self._get_env_float(
+            "SHOPIFY_RETRY_BACKOFF_SECONDS",
+            0.5,
+            min_value=0.1
+        )
         
         # Request tracking
         self.request_count = 0
         self.last_request_time = None
+
+    @staticmethod
+    def _get_env_float(name: str, default: float, min_value: float) -> float:
+        """Read an environment float with sane fallback and lower bound."""
+        raw = os.getenv(name)
+        if raw is None:
+            return default
+        try:
+            value = float(raw)
+            return max(min_value, value)
+        except ValueError:
+            return default
+
+    @staticmethod
+    def _get_env_int(name: str, default: int, min_value: int) -> int:
+        """Read an environment integer with sane fallback and lower bound."""
+        raw = os.getenv(name)
+        if raw is None:
+            return default
+        try:
+            value = int(raw)
+            return max(min_value, value)
+        except ValueError:
+            return default
     
     def _apply_rate_limiting(self):
         """
         Apply rate limiting between GraphQL requests
         
-        Shopify GraphQL allows 2 requests per second by default.
+        Defaults to ~3.3 requests/second, configurable via env.
         """
         if self.last_request_time:
             elapsed = time.time() - self.last_request_time
-            min_delay = 0.5  # 2 requests per second
+            min_delay = self.min_delay_seconds
             
             if elapsed < min_delay:
                 time.sleep(min_delay - elapsed)
@@ -83,30 +124,41 @@ class ShopifyAPI:
             RuntimeError: If GraphQL returns errors
             requests.RequestException: If HTTP request fails
         """
-        self._apply_rate_limiting()
-        
         payload = {
             "query": query,
             "variables": variables or {},
         }
-        
-        response = requests.post(
-            self.graphql_url,
-            json=payload,
-            headers=self.headers,
-            timeout=30
-        )
-        
-        response.raise_for_status()
-        data = response.json()
-        
-        # Check for GraphQL-level errors (still HTTP 200)
-        if "errors" in data:
-            raise RuntimeError(
-                f"GraphQL errors: {data['errors']}"
+
+        for attempt in range(self.max_retry_attempts):
+            self._apply_rate_limiting()
+
+            response = requests.post(
+                self.graphql_url,
+                json=payload,
+                headers=self.headers,
+                timeout=30
             )
-        
-        return data.get("data", {})
+
+            if response.status_code == 429:
+                backoff = self.retry_backoff_seconds * (2 ** attempt)
+                time.sleep(backoff)
+                continue
+
+            response.raise_for_status()
+            data = response.json()
+
+            # Check for GraphQL-level errors (still HTTP 200)
+            if "errors" in data:
+                raise RuntimeError(
+                    f"GraphQL errors: {data['errors']}"
+                )
+
+            return data.get("data", {})
+
+        raise RuntimeError(
+            "Shopify rate limited the request repeatedly (HTTP 429). "
+            "Try again shortly or increase delay settings."
+        )
     
     def test_connection(self) -> bool:
         """
@@ -311,6 +363,143 @@ class ShopifyAPI:
         
         except Exception as e:
             print(f"Error getting inventory summary: {e}")
+            return None
+
+    def get_total_inventory_fast(
+        self,
+        product_title: str
+    ) -> Optional[int]:
+        """
+        Get total inventory using a single GraphQL query.
+
+        This avoids one request per variant/location and is much faster
+        for large CSV files.
+
+        Args:
+            product_title: Product title to lookup
+
+        Returns:
+            Total inventory quantity, or None if product not found/error
+        """
+        try:
+            query = """
+            query SearchProductFast($query: String!) {
+              products(first: 1, query: $query) {
+                edges {
+                  node {
+                    id
+                    title
+                    variants(first: 100) {
+                      edges {
+                        node {
+                          id
+                          inventoryQuantity
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """
+
+            variables = {"query": f"title:{product_title}"}
+            data = self._call_graphql(query, variables)
+            products = data.get("products", {}).get("edges", [])
+
+            if not products:
+                return None
+
+            total = 0
+            variants = products[0].get("node", {}).get(
+                "variants",
+                {}
+            ).get("edges", [])
+
+            for edge in variants:
+                qty = edge.get("node", {}).get("inventoryQuantity")
+                if isinstance(qty, int):
+                    total += qty
+
+            return total
+
+        except Exception as e:
+            print(f"Fast inventory lookup failed for {product_title}: {e}")
+            return None
+
+    def get_inventory_snapshot_fast(
+        self,
+        product_title: str
+    ) -> Optional[Dict]:
+        """
+        Get total inventory and variant-level inventory in one request.
+
+        Args:
+            product_title: Product title search string
+
+        Returns:
+            {
+              "product_title": str,
+              "total_inventory": int,
+              "variants": [{"title": str, "inventory_quantity": int}]
+            }
+            or None if product not found/error.
+        """
+        try:
+            query = """
+            query SearchProductSnapshot($query: String!) {
+              products(first: 1, query: $query) {
+                edges {
+                  node {
+                    id
+                    title
+                    variants(first: 100) {
+                      edges {
+                        node {
+                          id
+                          title
+                          inventoryQuantity
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """
+
+            variables = {"query": f"title:{product_title}"}
+            data = self._call_graphql(query, variables)
+            products = data.get("products", {}).get("edges", [])
+
+            if not products:
+                return None
+
+            node = products[0].get("node", {})
+            variant_edges = node.get("variants", {}).get("edges", [])
+
+            variants = []
+            total = 0
+            for edge in variant_edges:
+                variant_node = edge.get("node", {})
+                qty = variant_node.get("inventoryQuantity")
+                if not isinstance(qty, int):
+                    qty = 0
+
+                variants.append({
+                    "title": variant_node.get("title", ""),
+                    "inventory_quantity": qty,
+                })
+                total += qty
+
+            return {
+                "product_title": node.get("title", ""),
+                "total_inventory": total,
+                "variants": variants,
+            }
+
+        except Exception as e:
+            print(f"Fast inventory snapshot failed for {product_title}: {e}")
             return None
     
     def check_bulk_products(

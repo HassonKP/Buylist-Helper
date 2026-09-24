@@ -3,8 +3,17 @@ Set objFSO = CreateObject("Scripting.FileSystemObject")
 
 ' Get the folder where this script is located
 strScriptPath = objFSO.GetParentFolderName(WScript.ScriptFullName)
-strPythonScript = objFSO.BuildPath(strScriptPath, "main.py")
+strProjectRoot = objFSO.GetParentFolderName(strScriptPath)
+strPythonScript = objFSO.BuildPath(strProjectRoot, "src\main.py")
+strRequirements = objFSO.BuildPath(strProjectRoot, "config\requirements.txt")
+strUvPath = objShell.ExpandEnvironmentStrings("%USERPROFILE%") & "\\.local\\bin\\uv.exe"
 
-' Run Python silently with the main.py script
-' The 0 means hide the window, False means don't wait for it to finish
-objShell.Run "python """ & strPythonScript & """", 0, False
+' Prefer uv-managed runtime because python.exe may be a Windows Store alias
+If objFSO.FileExists(strUvPath) Then
+	strCommand = """" & strUvPath & """ run --with-requirements """ & _
+				 strRequirements & """ python """ & strPythonScript & """"
+	objShell.Run strCommand, 0, False
+Else
+	' Fallback to python command if uv is unavailable
+	objShell.Run "python """ & strPythonScript & """", 0, False
+End If
